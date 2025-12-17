@@ -1,0 +1,405 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>PS Vita UVC — WebCodecs + WebGL bicubic + unsharp</title>
+<style>
+  html,body { height:100%; margin:0; background:#000; }
+  #ui { position:fixed; left:12px; top:12px; z-index:2; color:#fff; font-family:monospace; }
+  canvas { width:100vw; height:100vh; display:block; }
+  button { margin-left:8px; }
+  label { margin-right:8px; }
+  input[type=range] { vertical-align:middle; }
+</style>
+</head>
+<body>
+  <div id="ui">
+    <label>Camera:
+      <select id="cams"></select>
+    </label>
+    <button id="start">Start</button>
+    <button id="fs">Fullscreen</button>
+    <label>Sharpen: <input id="amount" type="range" min="0" max="1.5" step="0.01" value="0.6"></label>
+    <label>Radius: <input id="radius" type="range" min="0" max="3" step="0.1" value="1.0"></label>
+    <span id="stat"></span>
+  </div>
+  <canvas id="glcanvas"></canvas>
+
+<script>
+(async () => {
+  const cams = document.getElementById('cams');
+  const startBtn = document.getElementById('start');
+  const fsBtn = document.getElementById('fs');
+  const stat = document.getElementById('stat');
+  const canvas = document.getElementById('glcanvas');
+  const amountEl = document.getElementById('amount');
+  const radiusEl = document.getElementById('radius');
+
+  let trackProcessor, reader, stream, gl;
+  let srcTexture = null, upTexture = null, fbo = null;
+  let bicubicProgram = null, unsharpProgram = null;
+  let vbo = null;
+
+  let lastTs = 0, frames = 0;
+
+  function log(s){ stat.textContent = s; }
+
+  async function listCams() {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const videoInputs = devices.filter(d => d.kind === 'videoinput');
+    cams.innerHTML = '';
+    videoInputs.forEach(d=>{
+      const o = document.createElement('option');
+      o.value = d.deviceId;
+      o.textContent = d.label || 'Camera';
+      cams.appendChild(o);
+    });
+    if(videoInputs.length===0){
+      const o = document.createElement('option');
+      o.textContent = 'Nessuna webcam trovata';
+      cams.appendChild(o);
+    }
+  }
+
+  // WebGL helper: compile shader
+  function compileShader(gl, src, type){
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if(!gl.getShaderParameter(s, gl.COMPILE_STATUS)){
+      const info = gl.getShaderInfoLog(s);
+      gl.deleteShader(s);
+      throw new Error(info);
+    }
+    return s;
+  }
+
+  function createProgram(gl, vsSrc, fsSrc){
+    const vsS = compileShader(gl, vsSrc, gl.VERTEX_SHADER);
+    const fsS = compileShader(gl, fsSrc, gl.FRAGMENT_SHADER);
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vsS);
+    gl.attachShader(prog, fsS);
+    gl.linkProgram(prog);
+    if(!gl.getProgramParameter(prog, gl.LINK_STATUS)){
+      const info = gl.getProgramInfoLog(prog);
+      gl.deleteProgram(prog);
+      throw new Error(info);
+    }
+    return prog;
+  }
+
+  const vertexSrc = `
+    attribute vec2 aPos;
+    attribute vec2 aUV;
+    varying vec2 vUV;
+    void main(){ vUV = aUV; gl_Position = vec4(aPos, 0.0, 1.0); }
+  `;
+
+  // Bicubic (Catmull-Rom approximation) - WebGL1 compatible
+  const bicubicFs = `
+    precision mediump float;
+    varying vec2 vUV;
+    uniform sampler2D uTex;
+    uniform vec2 texSize;
+
+    float w(float x) {
+      x = abs(x);
+      if(x <= 1.0) return 1.0 - 2.0*x*x + x*x*x;
+      if(x < 2.0) return 4.0 - 8.0*x + 5.0*x*x - x*x*x;
+      return 0.0;
+    }
+
+    vec4 textureBicubic(sampler2D samp, vec2 uv, vec2 texSize) {
+      vec2 pixelPos = uv * texSize - 0.5;
+      vec2 base = floor(pixelPos);
+      vec2 f = pixelPos - base;
+      vec4 col = vec4(0.0);
+      float total = 0.0;
+      for(int j = -1; j <= 2; ++j){
+        for(int i = -1; i <= 2; ++i){
+          vec2 coord = (base + vec2(float(i), float(j)) + 0.5) / texSize;
+          float weight = w(float(i)-f.x) * w(float(j)-f.y);
+          col += texture2D(samp, coord) * weight;
+          total += weight;
+        }
+      }
+      return col / total;
+    }
+
+    void main(){
+      gl_FragColor = textureBicubic(uTex, vUV, texSize);
+    }
+  `;
+
+  // Unsharp mask - small 3x3 blur then add scaled high-frequency
+  const unsharpFs = `
+    precision mediump float;
+    varying vec2 vUV;
+    uniform sampler2D uTex;
+    uniform vec2 invTexSize;
+    uniform float amount;
+    uniform float radius;
+
+    vec4 blur9(sampler2D s, vec2 uv, vec2 invSize){
+      vec4 c = vec4(0.0);
+      c += texture2D(s, uv + invSize * vec2(-1.0, -1.0));
+      c += texture2D(s, uv + invSize * vec2( 0.0, -1.0));
+      c += texture2D(s, uv + invSize * vec2( 1.0, -1.0));
+      c += texture2D(s, uv + invSize * vec2(-1.0,  0.0));
+      c += texture2D(s, uv + invSize * vec2( 0.0,  0.0));
+      c += texture2D(s, uv + invSize * vec2( 1.0,  0.0));
+      c += texture2D(s, uv + invSize * vec2(-1.0,  1.0));
+      c += texture2D(s, uv + invSize * vec2( 0.0,  1.0));
+      c += texture2D(s, uv + invSize * vec2( 1.0,  1.0));
+      return c / 9.0;
+    }
+
+    void main(){
+      vec4 color = texture2D(uTex, vec2(vUV.x, -vUV.y + 1.0));
+      vec4 blurred = blur9(uTex, vec2(vUV.x, -vUV.y + 1.0), invTexSize * radius);
+      vec4 high = color - blurred;
+      gl_FragColor = color + high * amount;
+    }
+  `;
+
+  function initGL(srcW, srcH){
+    // try WebGL1
+    gl = canvas.getContext('webgl', {preserveDrawingBuffer:false, antialias:false});
+    if(!gl) throw new Error('No WebGL');
+
+    // compute output size to fit viewport while preserving aspect ratio
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
+    const targetW = Math.floor(window.innerWidth * dpr);
+    const targetH = Math.floor(window.innerHeight * dpr);
+    const scale = Math.min(targetW / srcW, targetH / srcH) || 1;
+    const outW = Math.max(1, Math.floor(srcW * scale));
+    const outH = Math.max(1, Math.floor(srcH * scale));
+
+    // set canvas drawing buffer size to output resolution, but keep CSS filling screen
+    canvas.width = outW; canvas.height = outH;
+    canvas.style.width = '100vw'; canvas.style.height = '100vh';
+
+    // create programs
+    bicubicProgram = createProgram(gl, vertexSrc, bicubicFs);
+    unsharpProgram = createProgram(gl, vertexSrc, unsharpFs);
+
+    // full-screen quad
+    const verts = new Float32Array([
+      -1,-1,  0,1,
+       1,-1,  1,1,
+      -1, 1,  0,0,
+      -1, 1,  0,0,
+       1,-1,  1,1,
+       1, 1,  1,0
+    ]);
+    vbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+
+    // create source texture (will be allocated with texImage2D later)
+    srcTexture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, srcTexture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    // create upscaled render target (upTexture) & framebuffer
+    upTexture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, upTexture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, canvas.width, canvas.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, upTexture, 0);
+    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+    if(status !== gl.FRAMEBUFFER_COMPLETE){ console.warn('FBO incomplete', status); }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+    // prepare attribute pointers for both programs (same layout)
+    [bicubicProgram, unsharpProgram].forEach(prog=>{
+      gl.useProgram(prog);
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      const aPos = gl.getAttribLocation(prog, 'aPos');
+      const aUV  = gl.getAttribLocation(prog, 'aUV');
+      gl.enableVertexAttribArray(aPos);
+      gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 16, 0);
+      gl.enableVertexAttribArray(aUV);
+      gl.vertexAttribPointer(aUV, 2, gl.FLOAT, false, 16, 8);
+    });
+
+    // done
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    gl.useProgram(null);
+  }
+
+  function uploadSrcBitmap(bitmap, srcW, srcH){
+    gl.bindTexture(gl.TEXTURE_2D, srcTexture);
+    try{
+      // try texSubImage2D (best performance when srcTexture already allocated)
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+    }catch(e){
+      // if not allocated yet or browser doesn't support this signature, fall back to texImage2D
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+    }
+    gl.bindTexture(gl.TEXTURE_2D, null);
+  }
+
+  function drawBicubic(srcW, srcH){
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.viewport(0,0, canvas.width, canvas.height);
+    gl.useProgram(bicubicProgram);
+    // bind source texture to unit 0
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, srcTexture);
+    const loc = gl.getUniformLocation(bicubicProgram, 'uTex');
+    const locSize = gl.getUniformLocation(bicubicProgram, 'texSize');
+    gl.uniform1i(loc, 0);
+    gl.uniform2f(locSize, srcW, srcH);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+  }
+
+  function drawUnsharp(){
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0,0, canvas.width, canvas.height);
+    gl.useProgram(unsharpProgram);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, upTexture);
+    const loc = gl.getUniformLocation(unsharpProgram, 'uTex');
+    const locInv = gl.getUniformLocation(unsharpProgram, 'invTexSize');
+    const locAmt = gl.getUniformLocation(unsharpProgram, 'amount');
+    const locRad = gl.getUniformLocation(unsharpProgram, 'radius');
+    gl.uniform1i(loc, 0);
+    gl.uniform2f(locInv, 1.0 / canvas.width, 1.0 / canvas.height);
+    gl.uniform1f(locAmt, parseFloat(amountEl.value));
+    gl.uniform1f(locRad, parseFloat(radiusEl.value));
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+  }
+
+  async function startStream(){
+    const deviceId = cams.value || undefined;
+    const constraints = {
+      audio:false,
+      video: {
+        deviceId: deviceId ? { exact: deviceId } : undefined,
+        width: { ideal: 1920 },
+        height:{ ideal: 1080 },
+        frameRate:{ ideal: 60 }
+      }
+    };
+    stream = await navigator.mediaDevices.getUserMedia(constraints);
+    const track = stream.getVideoTracks()[0];
+
+    if ('MediaStreamTrackProcessor' in window) {
+      try {
+        trackProcessor = new MediaStreamTrackProcessor({ track });
+        reader = trackProcessor.readable.getReader();
+
+        // read one frame to get size
+        const { value: vf } = await reader.read();
+        if(!vf) throw new Error('no frame');
+        const srcW = vf.codedWidth || 1280, srcH = vf.codedHeight || 720;
+
+        // init GL and allocate textures
+        initGL(srcW, srcH);
+
+        // allocate srcTexture to correct size (so texSubImage2D works)
+        gl.bindTexture(gl.TEXTURE_2D, srcTexture);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, srcW, srcH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+
+        // use first frame
+        const firstBitmap = await createImageBitmap(vf);
+        uploadSrcBitmap(firstBitmap, srcW, srcH);
+        firstBitmap.close();
+        vf.close();
+
+        // start pumping
+        pumpFrames(srcW, srcH);
+        return;
+      } catch (e) {
+        console.warn('WebCodecs path failed, fallback', e);
+      }
+    }
+
+    // Fallback: hidden video element + requestVideoFrameCallback
+    const v = document.createElement('video');
+    v.autoplay = true; v.playsInline = true; v.muted = true;
+    v.srcObject = stream;
+    await v.play();
+    const srcW = v.videoWidth || 1280, srcH = v.videoHeight || 720;
+    initGL(srcW, srcH);
+    gl.bindTexture(gl.TEXTURE_2D, srcTexture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, srcW, srcH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+
+    function onFrame(now, meta){
+      createImageBitmap(v).then(async bitmap=>{
+        uploadSrcBitmap(bitmap, srcW, srcH);
+        bitmap.close();
+        // render passes
+        drawBicubic(srcW, srcH);
+        drawUnsharp();
+        // stats
+        frames++;
+        const t = performance.now();
+        if(t - lastTs >= 1000){ log(`${frames} FPS`); frames = 0; lastTs = t; }
+      });
+      v.requestVideoFrameCallback(onFrame);
+    }
+    v.requestVideoFrameCallback(onFrame);
+  }
+
+  async function pumpFrames(srcW, srcH){
+    while(true){
+      const { value: vf, done } = await reader.read();
+      if(done) break;
+      const bm = await createImageBitmap(vf);
+      if(!gl) { bm.close(); vf.close(); break; }
+      // update src texture
+      uploadSrcBitmap(bm, srcW, srcH);
+      bm.close();
+      vf.close();
+      // render to upTexture using bicubic
+      drawBicubic(srcW, srcH);
+      // render to screen with unsharp
+      drawUnsharp();
+
+      // stats
+      frames++;
+      const t = performance.now();
+      if(t - lastTs >= 1000){ log(`${frames} FPS`); frames = 0; lastTs = t; }
+    }
+  }
+
+  startBtn.onclick = () => {
+    startBtn.disabled = true;
+    startStream().catch(err=>{
+      alert('Errore avvio stream: ' + err);
+      console.error(err);
+      startBtn.disabled = false;
+    });
+  };
+
+  fsBtn.onclick = async () => {
+    if (document.fullscreenElement) {
+      await document.exitFullscreen();
+    } else {
+      await canvas.requestFullscreen();
+      canvas.style.cursor = 'none';
+    }
+  };
+
+  // init
+  await listCams();
+  navigator.mediaDevices.ondevicechange = listCams;
+})();
+</script>
+</body>
+</html>
